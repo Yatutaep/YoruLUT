@@ -23,7 +23,7 @@ use crate::lut::{
 };
 use crate::matrix_engine::MatrixEngine;
 use crate::prompt::prompt_preset_name;
-use crate::shader_engine::ShaderController;
+use crate::shader_engine::{ShaderController, WM_OVERLAY_SHOWN};
 use crate::tray::{show_tray_menu, tray_cmd, TrayIcon, WM_TRAY_CALLBACK};
 use std::cell::RefCell;
 use std::mem::zeroed;
@@ -41,7 +41,7 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -58,6 +58,7 @@ const HK_TOGGLE: i32 = 1;
 const HK_HUD: i32 = 2;
 const HK_SPLIT: i32 = 3;
 const HK_NEXT: i32 = 4;
+const HK_QUIT: i32 = 5;
 
 struct AppState {
     cfg: Config,
@@ -275,7 +276,7 @@ fn main() {
         let base_luts = list_base_luts(&luts_dir);
         let active_lut = resolve_lut(&cfg.grade.base_lut, &luts_dir);
 
-        let shader = ShaderController::start(cfg.clone(), active_lut.clone());
+        let shader = ShaderController::start(coord_hwnd, cfg.clone(), active_lut.clone());
         let mut matrix = MatrixEngine::new();
         matrix.apply(&cfg, &active_lut);
 
@@ -318,26 +319,32 @@ fn main() {
         let _ = RegisterHotKey(
             Some(coord_hwnd),
             HK_TOGGLE,
-            MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             'C' as u32,
         );
         let _ = RegisterHotKey(
             Some(coord_hwnd),
             HK_HUD,
-            MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             'X' as u32,
         );
         let _ = RegisterHotKey(
             Some(coord_hwnd),
             HK_SPLIT,
-            MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             'S' as u32,
         );
         let _ = RegisterHotKey(
             Some(coord_hwnd),
             HK_NEXT,
-            MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             'N' as u32,
+        );
+        let _ = RegisterHotKey(
+            Some(coord_hwnd),
+            HK_QUIT,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            'Q' as u32,
         );
 
         let mut msg: MSG = zeroed();
@@ -450,8 +457,19 @@ unsafe extern "system" fn coord_wndproc(
                                 app.select_preset_by_id(&next_id);
                             }
                         }
+                        HK_QUIT => unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        },
                         _ => {}
                     }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_OVERLAY_SHOWN => {
+            APP_STATE.with(|slot| {
+                if let Some(app) = slot.borrow().as_ref() {
+                    app.hud.ensure_above_overlay();
                 }
             });
             LRESULT(0)
@@ -776,6 +794,10 @@ unsafe extern "system" fn coord_wndproc(
                                         let _ = set_autostart(!is_autostart_enabled());
                                         app.render_hud();
                                     }
+                                    HudCommand::ExitApp => unsafe {
+                                        let _ =
+                                            PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                                    },
                                     HudCommand::SelectPreset(idx) => {
                                         if let Some(p) = app.presets.get(idx) {
                                             let id = p.id.clone();
@@ -892,6 +914,7 @@ unsafe extern "system" fn coord_wndproc(
                 let _ = UnregisterHotKey(Some(hwnd), HK_HUD);
                 let _ = UnregisterHotKey(Some(hwnd), HK_SPLIT);
                 let _ = UnregisterHotKey(Some(hwnd), HK_NEXT);
+                let _ = UnregisterHotKey(Some(hwnd), HK_QUIT);
                 PostQuitMessage(0);
             }
             LRESULT(0)

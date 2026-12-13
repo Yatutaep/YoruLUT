@@ -15,15 +15,16 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    EnableWindow, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
     GetWindowRect, PostMessageW, RegisterClassW, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, MA_NOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HTTRANSPARENT,
+    HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -122,6 +123,7 @@ pub enum HudCommand {
     ToggleProtectCenter,
     ToggleShowHudStart,
     ToggleAutostart,
+    ExitApp,
     SelectPreset(usize),
 }
 
@@ -145,6 +147,7 @@ struct SliderZone {
 
 struct HudInputState {
     coord_hwnd: HWND,
+    visible: bool,
     buttons: Vec<ButtonZone>,
     sliders: Vec<SliderZone>,
     hovered_btn: Option<HudCommand>,
@@ -199,6 +202,7 @@ impl HudWindow {
         let class_w = to_wide("YoruLutHudWindow");
         let input = Arc::new(Mutex::new(HudInputState {
             coord_hwnd,
+            visible: false,
             buttons: Vec::new(),
             sliders: Vec::new(),
             hovered_btn: None,
@@ -223,7 +227,11 @@ impl HudWindow {
             let _ = RegisterClassW(&wc);
 
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                WS_EX_LAYERED
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOPMOST
+                    | WS_EX_TRANSPARENT,
                 PCWSTR(class_w.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -238,6 +246,7 @@ impl HudWindow {
             )
             .ok()?;
 
+            let _ = EnableWindow(hwnd, false);
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
             let raw = Arc::into_raw(Arc::clone(&input)) as isize;
@@ -261,9 +270,57 @@ impl HudWindow {
 
     pub fn set_visible(&mut self, show: bool) {
         self.visible = show;
+        if let Ok(mut g) = self.input.lock() {
+            g.visible = show;
+            if !show {
+                g.dragging_window = false;
+                g.active_slider = None;
+                g.hovered_btn = None;
+                g.hovered_slider = None;
+            }
+        }
         unsafe {
-            let _ = ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let new_ex = if show {
+                ex & !(WS_EX_TRANSPARENT.0 as isize)
+            } else {
+                ex | (WS_EX_TRANSPARENT.0 as isize)
+            };
+            if new_ex != ex {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_ex);
+            }
             if show {
+                let _ = EnableWindow(self.hwnd, true);
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            } else {
+                let _ = ReleaseCapture();
+                let _ = EnableWindow(self.hwnd, false);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    pub fn ensure_above_overlay(&self) {
+        if self.visible {
+            unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
                     Some(HWND_TOPMOST),
@@ -1260,9 +1317,9 @@ impl HudWindow {
 
                 cy += 10.0 * scale;
 
-                // Bottom utility bar
+                // Bottom utility bar (includes explicit Exit App button)
                 let b_gap = 6.0 * scale;
-                let act_w = (iw - b_gap * 3.0) / 4.0;
+                let act_w = (iw - b_gap * 4.0) / 5.0;
                 let act_h = 28.0 * scale;
                 let bottom_cmds = [
                     (
@@ -1273,13 +1330,15 @@ impl HudWindow {
                             s.btn_split_off
                         },
                         cfg.split_preview,
+                        false,
                     ),
-                    (HudCommand::OpenLutsFolder, s.btn_open_luts, false),
-                    (HudCommand::ReloadLuts, s.btn_reload, false),
-                    (HudCommand::ResetPreset, s.btn_reset, false),
+                    (HudCommand::OpenLutsFolder, s.btn_open_luts, false, false),
+                    (HudCommand::ReloadLuts, s.btn_reload, false, false),
+                    (HudCommand::ResetPreset, s.btn_reset, false, false),
+                    (HudCommand::ExitApp, s.btn_exit_app, false, true),
                 ];
 
-                for (idx, (cmd, lbl, lit)) in bottom_cmds.into_iter().enumerate() {
+                for (idx, (cmd, lbl, lit, is_exit)) in bottom_cmds.into_iter().enumerate() {
                     let bx = ix + (idx as f32) * (act_w + b_gap);
                     let is_hov = hov_btn == Some(cmd);
                     fill_rounded(
@@ -1293,6 +1352,17 @@ impl HudWindow {
                     );
                     if lit {
                         stroke_rounded(rt, bx, cy, act_w, act_h, 8.0 * scale, 1.0 * scale, cyan);
+                    } else if is_exit {
+                        stroke_rounded(
+                            rt,
+                            bx,
+                            cy,
+                            act_w,
+                            act_h,
+                            8.0 * scale,
+                            1.0 * scale,
+                            magenta.with_alpha(if is_hov { 0.9 } else { 0.55 }),
+                        );
                     }
                     draw_text(
                         rt,
@@ -1302,7 +1372,13 @@ impl HudWindow {
                         cy,
                         act_w - 8.0 * scale,
                         act_h,
-                        if lit { cyan } else { text },
+                        if lit {
+                            cyan
+                        } else if is_exit {
+                            magenta
+                        } else {
+                            text
+                        },
                     );
                     buttons.push(ButtonZone {
                         x: bx,
@@ -1393,6 +1469,7 @@ fn encode_cmd(cmd: HudCommand) -> usize {
         HudCommand::ToggleProtectCenter => 23,
         HudCommand::ToggleShowHudStart => 24,
         HudCommand::ToggleAutostart => 25,
+        HudCommand::ExitApp => 26,
         HudCommand::SelectPreset(i) => 100 + i,
     }
 }
@@ -1424,6 +1501,7 @@ pub fn decode_cmd(v: usize) -> Option<HudCommand> {
         23 => Some(HudCommand::ToggleProtectCenter),
         24 => Some(HudCommand::ToggleShowHudStart),
         25 => Some(HudCommand::ToggleAutostart),
+        26 => Some(HudCommand::ExitApp),
         100..=199 => Some(HudCommand::SelectPreset(v - 100)),
         _ => None,
     }
@@ -1443,7 +1521,31 @@ unsafe extern "system" fn hud_wndproc(
 
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => {
+            let visible = state_arc.lock().map(|st| st.visible).unwrap_or(false);
+            if !visible {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            if let Ok(st) = state_arc.lock() {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(st.coord_hwnd),
+                        WM_HUD_COMMAND,
+                        WPARAM(encode_cmd(HudCommand::HideHud)),
+                        LPARAM(0),
+                    );
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
+            let visible = state_arc.lock().map(|st| st.visible).unwrap_or(false);
+            if !visible {
+                return LRESULT(0);
+            }
             let lx = ((lparam.0 as usize) & 0xFFFF) as i16 as f32;
             let ly = (((lparam.0 as usize) >> 16) & 0xFFFF) as i16 as f32;
 
@@ -1538,6 +1640,10 @@ unsafe extern "system" fn hud_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            let visible = state_arc.lock().map(|st| st.visible).unwrap_or(false);
+            if !visible {
+                return LRESULT(0);
+            }
             let lx = ((lparam.0 as usize) & 0xFFFF) as i16 as f32;
             let ly = (((lparam.0 as usize) >> 16) & 0xFFFF) as i16 as f32;
             let mut capture = false;

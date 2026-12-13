@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGIOutput1,
-    IDXGIOutputDuplication, IDXGIResource, IDXGISwapChain1, DXGI_ERROR_ACCESS_LOST,
+    IDXGIOutputDuplication, IDXGIResource, IDXGISwapChain1,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
@@ -38,15 +38,17 @@ use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-    RegisterClassW, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, PM_REMOVE,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowDisplayAffinity,
+    PeekMessageW, PostMessageW, RegisterClassW, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA,
+    MA_NOACTIVATE, MSG, PM_REMOVE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Interface, PCSTR, PCWSTR};
 
+pub const WM_OVERLAY_SHOWN: u32 = WM_APP + 60;
 const OVERLAY_CLASS: &str = "YoruLutOverlayWindow";
 
 #[repr(C)]
@@ -101,7 +103,7 @@ pub struct ShaderController {
 }
 
 impl ShaderController {
-    pub fn start(cfg: Config, initial_lut: Lut3D) -> Self {
+    pub fn start(coord_hwnd: HWND, cfg: Config, initial_lut: Lut3D) -> Self {
         let shared = Arc::new(Mutex::new(ShaderShared {
             cfg,
             active_lut: initial_lut,
@@ -113,9 +115,10 @@ impl ShaderController {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared_bg = Arc::clone(&shared);
         let stop_bg = Arc::clone(&stop_flag);
+        let coord_raw = coord_hwnd.0 as isize;
 
         let worker = thread::spawn(move || {
-            run_shader_worker(shared_bg, stop_bg);
+            run_shader_worker(coord_raw, shared_bg, stop_bg);
         });
 
         Self {
@@ -214,9 +217,20 @@ struct GpuPipeline {
     has_captured_frame: bool,
 }
 
-fn run_shader_worker(shared: Arc<Mutex<ShaderShared>>, stop: Arc<AtomicBool>) {
+fn verify_capture_exclusion(hwnd: HWND) -> bool {
+    unsafe {
+        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
+            return false;
+        }
+        let mut aff = 0u32;
+        GetWindowDisplayAffinity(hwnd, &mut aff).is_ok() && aff == WDA_EXCLUDEFROMCAPTURE.0
+    }
+}
+
+fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: Arc<AtomicBool>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let coord_hwnd = HWND(coord_raw as *mut c_void);
 
         let Ok((overlay_hwnd, mon_x, mon_y, mon_w, mon_h, output1, adapter)) =
             create_excluded_overlay_and_output()
@@ -259,8 +273,10 @@ fn run_shader_worker(shared: Arc<Mutex<ShaderShared>>, stop: Arc<AtomicBool>) {
 
         let mut overlay_visible = false;
         let start_time = Instant::now();
-        let mut last_present = Instant::now();
+        let mut last_present = Instant::now() - Duration::from_secs(1);
         let mut last_reacquire = Instant::now() - Duration::from_secs(1);
+        let mut duplication_lost = false;
+        let mut pending_dirty = true;
 
         while !stop.load(Ordering::Relaxed) {
             pump_window_messages(overlay_hwnd);
@@ -280,6 +296,10 @@ fn run_shader_worker(shared: Arc<Mutex<ShaderShared>>, stop: Arc<AtomicBool>) {
                 }
             };
 
+            if was_dirty {
+                pending_dirty = true;
+            }
+
             let should_be_active = cfg.enabled && cfg.engine == "shader";
 
             if !should_be_active {
@@ -287,38 +307,66 @@ fn run_shader_worker(shared: Arc<Mutex<ShaderShared>>, stop: Arc<AtomicBool>) {
                     let _ = ShowWindow(overlay_hwnd, SW_HIDE);
                     overlay_visible = false;
                 }
-                thread::sleep(Duration::from_millis(45));
+                gpu.has_captured_frame = false;
+                thread::sleep(Duration::from_millis(50));
                 continue;
             }
 
             if let Some(lut) = new_lut {
                 let _ = gpu.upload_lut(&lut, lut_rev);
+                pending_dirty = true;
             }
             let desired_div = cfg.bloom_divisor();
             if desired_div != gpu.bloom_divisor {
                 let _ = gpu.resize_bloom_targets(desired_div);
+                pending_dirty = true;
             }
 
-            if !overlay_visible {
-                let _ = SetWindowPos(
-                    overlay_hwnd,
-                    Some(HWND_TOPMOST),
-                    mon_x,
-                    mon_y,
-                    mon_w as i32,
-                    mon_h as i32,
-                    SWP_NOACTIVATE,
-                );
-                let _ = ShowWindow(overlay_hwnd, SW_SHOWNOACTIVATE);
-                overlay_visible = true;
+            // If device was removed/reset (e.g. GPU TDR), hide overlay & fall back safely to Matrix mode
+            if gpu.device.GetDeviceRemovedReason().is_err() {
+                if overlay_visible {
+                    let _ = ShowWindow(overlay_hwnd, SW_HIDE);
+                }
+                if let Ok(mut g) = shared.lock() {
+                    g.last_error = Some("GPU device reset detected; switching to Matrix".to_string());
+                    g.fallback_matrix = true;
+                }
+                break;
+            }
+
+            // Re-acquire duplication cleanly when lost (e.g. UAC / Secure Desktop / zapret.bat)
+            if duplication_lost {
+                if overlay_visible {
+                    let _ = ShowWindow(overlay_hwnd, SW_HIDE);
+                    overlay_visible = false;
+                }
+                gpu.has_captured_frame = false;
+
+                if last_reacquire.elapsed() >= Duration::from_millis(350) {
+                    last_reacquire = Instant::now();
+                    if gpu.recreate_duplication().is_ok() {
+                        duplication_lost = false;
+                        pending_dirty = true;
+                    }
+                }
+                thread::sleep(Duration::from_millis(40));
+                continue;
             }
 
             let animated = cfg.grade.grain > 0.005 || cfg.grade.scanlines > 0.005;
             let frame_interval = if cfg.fps_cap > 0 {
                 Duration::from_secs_f64(1.0 / (cfg.fps_cap as f64))
             } else {
-                Duration::from_millis(8)
+                Duration::from_millis(7) // Safe ~144Hz ceiling even when uncapped
             };
+
+            // Strict frame-rate pacing BEFORE polling/presenting prevents any GPU feedback spin loop
+            let since_present = last_present.elapsed();
+            if !pending_dirty && since_present < frame_interval {
+                let wait = (frame_interval - since_present).min(Duration::from_millis(16));
+                thread::sleep(wait);
+                continue;
+            }
 
             let timeout_ms = if animated { 8 } else { 33 };
             let mut got_new_desktop_frame = false;
@@ -328,32 +376,65 @@ fn run_shader_worker(shared: Arc<Mutex<ShaderShared>>, stop: Arc<AtomicBool>) {
                     got_new_desktop_frame = updated;
                 }
                 Err(hr) if hr == DXGI_ERROR_WAIT_TIMEOUT => {}
-                Err(hr) if hr == DXGI_ERROR_ACCESS_LOST => {
-                    if last_reacquire.elapsed() >= Duration::from_millis(250) {
-                        last_reacquire = Instant::now();
-                        let _ = gpu.recreate_duplication();
+                Err(_hr) => {
+                    // Any non-timeout DXGI error (DXGI_ERROR_ACCESS_LOST, E_ACCESSDENIED during UAC):
+                    // Immediately hide overlay so screen never freezes or turns solid-tinted!
+                    if overlay_visible {
+                        let _ = ShowWindow(overlay_hwnd, SW_HIDE);
+                        overlay_visible = false;
                     }
-                }
-                Err(_) => {
-                    if last_reacquire.elapsed() >= Duration::from_millis(500) {
-                        last_reacquire = Instant::now();
-                        let _ = gpu.recreate_duplication();
-                    }
+                    gpu.has_captured_frame = false;
+                    duplication_lost = true;
+                    last_reacquire = Instant::now();
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
                 }
             }
 
             let need_render = gpu.has_captured_frame
                 && (got_new_desktop_frame
-                    || was_dirty
+                    || pending_dirty
                     || (animated && last_present.elapsed() >= frame_interval));
 
             if need_render {
                 let elapsed_s = start_time.elapsed().as_secs_f32();
                 if gpu.render_frame(&cfg, elapsed_s).is_ok() {
                     last_present = Instant::now();
+                    pending_dirty = false;
+
+                    if !overlay_visible {
+                        if !verify_capture_exclusion(overlay_hwnd) {
+                            let _ = ShowWindow(overlay_hwnd, SW_HIDE);
+                            if let Ok(mut g) = shared.lock() {
+                                g.last_error = Some("WDA_EXCLUDEFROMCAPTURE verification failed".to_string());
+                                g.fallback_matrix = true;
+                            }
+                            break;
+                        }
+                        let _ = SetWindowPos(
+                            overlay_hwnd,
+                            Some(HWND_TOPMOST),
+                            mon_x,
+                            mon_y,
+                            mon_w as i32,
+                            mon_h as i32,
+                            SWP_NOACTIVATE,
+                        );
+                        let _ = ShowWindow(overlay_hwnd, SW_SHOWNOACTIVATE);
+                        overlay_visible = true;
+                        let _ = PostMessageW(Some(coord_hwnd), WM_OVERLAY_SHOWN, WPARAM(0), LPARAM(0));
+                    }
+                } else {
+                    if overlay_visible {
+                        let _ = ShowWindow(overlay_hwnd, SW_HIDE);
+                        overlay_visible = false;
+                    }
+                    gpu.has_captured_frame = false;
+                    duplication_lost = true;
+                    last_reacquire = Instant::now();
                 }
             } else if !got_new_desktop_frame {
-                thread::sleep(Duration::from_millis(4));
+                thread::sleep(Duration::from_millis(6));
             }
         }
 
@@ -681,7 +762,7 @@ impl GpuPipeline {
                 return Err(e.code());
             }
 
-            let updated = info.LastPresentTime != 0 || info.AccumulatedFrames > 0;
+            let updated = info.LastPresentTime != 0 && info.AccumulatedFrames > 0;
             if updated {
                 if let Some(res) = res_opt {
                     if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
@@ -793,7 +874,7 @@ impl GpuPipeline {
             self.ctx.PSSetShaderResources(0, Some(&[None, None, None]));
 
             self.swap_chain
-                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
+                .Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
                 .ok()
                 .map_err(|e| format!("Present: {e}"))?;
             Ok(())
