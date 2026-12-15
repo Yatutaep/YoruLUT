@@ -28,10 +28,12 @@ use crate::tray::{show_tray_menu, tray_cmd, TrayIcon, WM_TRAY_CALLBACK};
 use std::cell::RefCell;
 use std::mem::zeroed;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    FreeLibrary, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
@@ -50,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
     WM_TIMER, WNDCLASSW,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCSTR, PCWSTR};
 
 const COORD_CLASS: &str = "YoruLutCoordinatorWindow";
 const TIMER_WATCH: usize = 1;
@@ -61,6 +63,7 @@ const HK_NEXT: i32 = 4;
 const HK_QUIT: i32 = 5;
 
 struct AppState {
+    coord_hwnd: HWND,
     cfg: Config,
     cfg_path: PathBuf,
     luts_dir: PathBuf,
@@ -81,6 +84,17 @@ impl AppState {
     fn sync_engines(&mut self) {
         self.shader.update_config(&self.cfg);
         self.matrix.apply(&self.cfg, &self.active_lut);
+    }
+
+    fn ensure_shader_started(&mut self) {
+        self.fallback_checked = false;
+        if !self.shader.is_alive() {
+            self.shader = ShaderController::start(
+                self.coord_hwnd,
+                self.cfg.clone(),
+                self.active_lut.clone(),
+            );
+        }
     }
 
     fn base_lut_label(&self) -> String {
@@ -131,6 +145,25 @@ impl AppState {
 
 thread_local! {
     static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+fn enable_dark_win32_menus() {
+    type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemesFn = unsafe extern "system" fn();
+    unsafe {
+        let dll_w = to_wide("uxtheme.dll");
+        if let Ok(hmod) = LoadLibraryW(PCWSTR(dll_w.as_ptr())) {
+            if let Some(p_mode) = GetProcAddress(hmod, PCSTR(135usize as *const u8)) {
+                let set_mode: SetPreferredAppModeFn = std::mem::transmute(p_mode);
+                let _ = set_mode(1); // AllowDark
+            }
+            if let Some(p_flush) = GetProcAddress(hmod, PCSTR(136usize as *const u8)) {
+                let flush: FlushMenuThemesFn = std::mem::transmute(p_flush);
+                flush();
+            }
+            let _ = FreeLibrary(hmod);
+        }
+    }
 }
 
 fn attach_console() {
@@ -233,6 +266,7 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        enable_dark_win32_menus();
 
         let mutex_w = to_wide("Local\\YoruLutInstanceMutex");
         let _mutex = CreateMutexW(None, false, PCWSTR(mutex_w.as_ptr()));
@@ -291,6 +325,7 @@ fn main() {
         let tray = TrayIcon::new(coord_hwnd);
 
         let mut app = AppState {
+            coord_hwnd,
             cfg,
             cfg_path,
             luts_dir,
@@ -656,6 +691,9 @@ unsafe extern "system" fn coord_wndproc(
                                         } else {
                                             "matrix".to_string()
                                         };
+                                        if app.cfg.engine == "shader" {
+                                            app.ensure_shader_started();
+                                        }
                                         app.sync_engines();
                                         app.dirty_save = true;
                                         app.render_hud();
@@ -841,6 +879,7 @@ unsafe extern "system" fn coord_wndproc(
                         }
                         tray_cmd::ENGINE_SHADER => {
                             app.cfg.engine = "shader".to_string();
+                            app.ensure_shader_started();
                             app.sync_engines();
                             app.dirty_save = true;
                             app.render_hud();

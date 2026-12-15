@@ -11,24 +11,33 @@ pub struct MatrixEngine {
 
 impl MatrixEngine {
     pub fn new() -> Self {
-        let initialized = unsafe { MagInitialize().as_bool() };
         Self {
-            initialized,
+            initialized: false,
             active: false,
         }
     }
 
     pub fn apply(&mut self, cfg: &Config, base_lut: &Lut3D) {
-        if !self.initialized {
-            return;
-        }
         let should_apply = cfg.enabled && cfg.engine == "matrix";
         if !should_apply {
             if self.active {
                 self.reset_identity();
                 self.active = false;
             }
+            if self.initialized {
+                unsafe {
+                    let _ = MagUninitialize();
+                }
+                self.initialized = false;
+            }
             return;
+        }
+
+        if !self.initialized {
+            self.initialized = unsafe { MagInitialize().as_bool() };
+            if !self.initialized {
+                return;
+            }
         }
 
         let effect = compute_matrix_from_lut(base_lut, cfg);
