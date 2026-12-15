@@ -1,4 +1,5 @@
 /target/
+/screenshots/
 *.bak-*
 *.old.exe
 *.prev.exe

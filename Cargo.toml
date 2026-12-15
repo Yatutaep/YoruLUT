@@ -1,6 +1,6 @@
 [package]
 name = "yorulut"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Real-time Cyberpunk 3D LUT & shader color-grading overlay for the entire Windows 11 desktop and all windows"

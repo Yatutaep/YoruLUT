@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::lut::Lut3D;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -14,11 +15,12 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
     ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
     ID3D11Texture3D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE3D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC,
+    D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE3D_DESC,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::DirectComposition::{
@@ -50,6 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, PCSTR, PCWSTR};
 
 pub const WM_OVERLAY_SHOWN: u32 = WM_APP + 60;
+pub const WM_SCREENSHOT_SAVED: u32 = WM_APP + 61;
 const OVERLAY_CLASS: &str = "YoruLutOverlayWindow";
 
 #[repr(C)]
@@ -88,13 +91,24 @@ struct ShaderConstants {
 }
 
 #[derive(Clone)]
+pub struct ScreenshotRequest {
+    pub split_override: Option<bool>,
+    pub target_point: POINT,
+    pub out_path: PathBuf,
+    pub created: Instant,
+}
+
+#[derive(Clone)]
 pub struct ShaderShared {
     pub cfg: Config,
+    pub cfg_revision: u64,
     pub active_lut: Lut3D,
     pub lut_revision: u64,
-    pub dirty: bool,
     pub last_error: Option<String>,
     pub fallback_matrix: bool,
+    pub active_monitors: usize,
+    pub screenshot_req: Option<ScreenshotRequest>,
+    pub screenshot_result: Option<Result<String, String>>,
 }
 
 pub struct ShaderController {
@@ -108,11 +122,14 @@ impl ShaderController {
     pub fn start(coord_hwnd: HWND, cfg: Config, initial_lut: Lut3D) -> Self {
         let shared = Arc::new(Mutex::new(ShaderShared {
             cfg,
+            cfg_revision: 1,
             active_lut: initial_lut,
             lut_revision: 1,
-            dirty: true,
             last_error: None,
             fallback_matrix: false,
+            active_monitors: 0,
+            screenshot_req: None,
+            screenshot_result: None,
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
@@ -122,7 +139,7 @@ impl ShaderController {
         let coord_raw = coord_hwnd.0 as isize;
 
         let worker = thread::spawn(move || {
-            run_shader_worker(coord_raw, shared_bg, stop_bg);
+            run_shader_supervisor(coord_raw, shared_bg, stop_bg);
             alive_bg.store(false, Ordering::SeqCst);
         });
 
@@ -138,10 +155,18 @@ impl ShaderController {
         self.alive.load(Ordering::Relaxed)
     }
 
+    pub fn active_monitor_count(&self) -> usize {
+        self.shared
+            .lock()
+            .map(|g| g.active_monitors)
+            .unwrap_or(1)
+            .max(1)
+    }
+
     pub fn update_config(&self, cfg: &Config) {
         if let Ok(mut g) = self.shared.lock() {
             g.cfg = cfg.clone();
-            g.dirty = true;
+            g.cfg_revision = g.cfg_revision.saturating_add(1);
         }
     }
 
@@ -149,8 +174,32 @@ impl ShaderController {
         if let Ok(mut g) = self.shared.lock() {
             g.active_lut = lut;
             g.lut_revision = g.lut_revision.saturating_add(1);
-            g.dirty = true;
+            g.cfg_revision = g.cfg_revision.saturating_add(1);
         }
+    }
+
+    pub fn request_screenshot(
+        &self,
+        split_override: Option<bool>,
+        target_point: POINT,
+        out_path: PathBuf,
+    ) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.screenshot_req = Some(ScreenshotRequest {
+                split_override,
+                target_point,
+                out_path,
+                created: Instant::now(),
+            });
+            g.cfg_revision = g.cfg_revision.saturating_add(1);
+        }
+    }
+
+    pub fn take_screenshot_result(&self) -> Option<Result<String, String>> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|mut g| g.screenshot_result.take())
     }
 
     pub fn needs_matrix_fallback(&self) -> Option<String> {
@@ -220,6 +269,7 @@ struct GpuPipeline {
     ps_bloom_extract: ID3D11PixelShader,
     ps_bloom_blur: ID3D11PixelShader,
     ps_composite: ID3D11PixelShader,
+    device_name: String,
     mon_x: i32,
     mon_y: i32,
     width: u32,
@@ -346,14 +396,62 @@ fn raise_above_shell_if_needed(
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct MonitorKey {
+    device_name: String,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    is_primary: bool,
+}
+
+struct DxgiOutputInfo {
+    key: MonitorKey,
+    output1: IDXGIOutput1,
+    adapter: IDXGIAdapter1,
+}
+
+struct RunningMonitorWorker {
+    key: MonitorKey,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RunningMonitorWorker {
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn build_overlay_and_pipeline(
+    target_device: Option<&str>,
     lut: &Lut3D,
     lut_rev: u64,
-) -> Result<(HWND, GpuPipeline), String> {
-    let (mon_x, mon_y, mon_w, mon_h, output1, adapter) = find_primary_dxgi_output()?;
-    let hwnd = create_excluded_overlay_window(mon_x, mon_y, mon_w, mon_h)?;
-    match GpuPipeline::new(hwnd, &adapter, &output1, mon_x, mon_y, mon_w, mon_h, lut, lut_rev) {
-        Ok(gpu) => Ok((hwnd, gpu)),
+) -> Result<(HWND, GpuPipeline, MonitorKey), String> {
+    let info = find_dxgi_output(target_device)?;
+    let hwnd = create_excluded_overlay_window(
+        info.key.mon_x,
+        info.key.mon_y,
+        info.key.mon_w,
+        info.key.mon_h,
+    )?;
+    match GpuPipeline::new(
+        hwnd,
+        &info.adapter,
+        &info.output1,
+        info.key.device_name.clone(),
+        info.key.mon_x,
+        info.key.mon_y,
+        info.key.mon_w,
+        info.key.mon_h,
+        lut,
+        lut_rev,
+    ) {
+        Ok(gpu) => Ok((hwnd, gpu, info.key)),
         Err(err) => {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -363,7 +461,185 @@ fn build_overlay_and_pipeline(
     }
 }
 
-fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: Arc<AtomicBool>) {
+fn claim_screenshot_if_mine(
+    shared: &Arc<Mutex<ShaderShared>>,
+    mon_x: i32,
+    mon_y: i32,
+    width: u32,
+    height: u32,
+    is_primary: bool,
+) -> Option<ScreenshotRequest> {
+    let mut g = shared.lock().ok()?;
+    let req = g.screenshot_req.as_ref()?;
+    let pt = req.target_point;
+    let in_bounds = pt.x >= mon_x
+        && pt.x < mon_x + (width as i32)
+        && pt.y >= mon_y
+        && pt.y < mon_y + (height as i32);
+    if in_bounds || (is_primary && req.created.elapsed() >= Duration::from_millis(250)) {
+        g.screenshot_req.take()
+    } else {
+        None
+    }
+}
+
+fn post_screenshot_error(coord_raw: isize, shared: &Arc<Mutex<ShaderShared>>, err: String) {
+    if let Ok(mut g) = shared.lock() {
+        g.screenshot_result = Some(Err(err));
+    }
+    unsafe {
+        let coord = HWND(coord_raw as *mut c_void);
+        let _ = PostMessageW(Some(coord), WM_SCREENSHOT_SAVED, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn fulfill_screenshot_if_claimed(
+    coord_raw: isize,
+    shared: &Arc<Mutex<ShaderShared>>,
+    gpu: &GpuPipeline,
+    cfg: &Config,
+    is_primary: bool,
+    elapsed_s: f32,
+) {
+    let Some(req) = claim_screenshot_if_mine(
+        shared,
+        gpu.mon_x,
+        gpu.mon_y,
+        gpu.width,
+        gpu.height,
+        is_primary,
+    ) else {
+        return;
+    };
+    let mut shot_cfg = cfg.clone();
+    shot_cfg.enabled = true;
+    if let Some(sp) = req.split_override {
+        shot_cfg.split_preview = sp;
+    }
+    match gpu.capture_screenshot_rgb(&shot_cfg, elapsed_s) {
+        Ok(rgb) => {
+            let shared_bg = Arc::clone(shared);
+            let w = gpu.width;
+            let h = gpu.height;
+            thread::spawn(move || {
+                let res = crate::png::write_rgb_png(&req.out_path, w, h, &rgb).map(|_| {
+                    req.out_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("screenshot.png")
+                        .to_string()
+                });
+                if let Ok(mut g) = shared_bg.lock() {
+                    g.screenshot_result = Some(res);
+                }
+                unsafe {
+                    let coord = HWND(coord_raw as *mut c_void);
+                    let _ = PostMessageW(Some(coord), WM_SCREENSHOT_SAVED, WPARAM(0), LPARAM(0));
+                }
+            });
+        }
+        Err(err) => post_screenshot_error(coord_raw, shared, err),
+    }
+}
+
+fn run_shader_supervisor(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: Arc<AtomicBool>) {
+    let mut workers: Vec<RunningMonitorWorker> = Vec::new();
+    let mut last_scan = Instant::now() - Duration::from_secs(10);
+    let mut last_all_monitors: Option<bool> = None;
+    let mut empty_failures: u32 = 0;
+
+    while !stop.load(Ordering::Relaxed) {
+        let all_monitors = shared
+            .lock()
+            .map(|g| g.cfg.all_monitors)
+            .unwrap_or(true);
+
+        if last_all_monitors != Some(all_monitors) || last_scan.elapsed() >= Duration::from_millis(750)
+        {
+            last_all_monitors = Some(all_monitors);
+            last_scan = Instant::now();
+
+            match enum_dxgi_outputs(all_monitors) {
+                Ok(targets) => {
+                    empty_failures = 0;
+                    let mut i = 0;
+                    while i < workers.len() {
+                        let still_present = targets.iter().any(|t| t.key == workers[i].key);
+                        if !still_present {
+                            let mut w = workers.remove(i);
+                            w.shutdown();
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    for t in targets {
+                        if !workers.iter().any(|w| w.key == t.key) {
+                            let w_stop = Arc::new(AtomicBool::new(false));
+                            let w_stop_bg = Arc::clone(&w_stop);
+                            let shared_bg = Arc::clone(&shared);
+                            let key_clone = t.key.clone();
+                            let handle = thread::spawn(move || {
+                                run_monitor_worker(coord_raw, shared_bg, w_stop_bg, key_clone);
+                            });
+                            workers.push(RunningMonitorWorker {
+                                key: t.key,
+                                stop: w_stop,
+                                handle: Some(handle),
+                            });
+                        }
+                    }
+                    if let Ok(mut g) = shared.lock() {
+                        g.active_monitors = workers.len();
+                    }
+                }
+                Err(err) => {
+                    empty_failures += 1;
+                    if empty_failures >= 15 && workers.is_empty() {
+                        if let Ok(mut g) = shared.lock() {
+                            g.last_error = Some(err);
+                            g.fallback_matrix = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut idx = 0;
+        while idx < workers.len() {
+            let finished = workers[idx]
+                .handle
+                .as_ref()
+                .map(|h| h.is_finished())
+                .unwrap_or(true);
+            if finished {
+                let mut w = workers.remove(idx);
+                w.shutdown();
+            } else {
+                idx += 1;
+            }
+        }
+
+        if let Ok(g) = shared.lock() {
+            if g.fallback_matrix {
+                break;
+            }
+        }
+
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    for mut w in workers {
+        w.shutdown();
+    }
+}
+
+fn run_monitor_worker(
+    coord_raw: isize,
+    shared: Arc<Mutex<ShaderShared>>,
+    stop: Arc<AtomicBool>,
+    mon_key: MonitorKey,
+) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let coord_hwnd = HWND(coord_raw as *mut c_void);
@@ -376,12 +652,15 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
         };
 
         let (mut overlay_hwnd, mut gpu_opt): (Option<HWND>, Option<GpuPipeline>) =
-            match build_overlay_and_pipeline(&initial_lut.0, initial_lut.1) {
-                Ok((hwnd, p)) => (Some(hwnd), Some(p)),
+            match build_overlay_and_pipeline(Some(&mon_key.device_name), &initial_lut.0, initial_lut.1)
+            {
+                Ok((hwnd, p, _)) => (Some(hwnd), Some(p)),
                 Err(err) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.last_error = Some(err);
-                        g.fallback_matrix = true;
+                    if mon_key.is_primary {
+                        if let Ok(mut g) = shared.lock() {
+                            g.last_error = Some(err);
+                            g.fallback_matrix = true;
+                        }
                     }
                     CoUninitialize();
                     return;
@@ -399,6 +678,7 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
         let mut needs_rebuild = false;
         let mut reacquire_failures: u32 = 0;
         let mut rebuild_failures: u32 = 0;
+        let mut last_cfg_rev: u64 = 0;
         let mut pending_dirty = true;
 
         while !stop.load(Ordering::Relaxed) {
@@ -407,22 +687,27 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
             }
 
             let cur_uploaded_rev = gpu_opt.as_ref().map(|g| g.uploaded_lut_rev).unwrap_or(0);
-            let (cfg, active_lut, lut_rev, new_lut, was_dirty) = {
-                if let Ok(mut g) = shared.lock() {
-                    let dirty = g.dirty;
-                    g.dirty = false;
+            let (cfg, cfg_rev, active_lut, lut_rev, new_lut) = {
+                if let Ok(g) = shared.lock() {
                     let lut = if g.lut_revision != cur_uploaded_rev {
                         Some(g.active_lut.clone())
                     } else {
                         None
                     };
-                    (g.cfg.clone(), g.active_lut.clone(), g.lut_revision, lut, dirty)
+                    (
+                        g.cfg.clone(),
+                        g.cfg_revision,
+                        g.active_lut.clone(),
+                        g.lut_revision,
+                        lut,
+                    )
                 } else {
                     break;
                 }
             };
 
-            if was_dirty {
+            if cfg_rev != last_cfg_rev {
+                last_cfg_rev = cfg_rev;
                 pending_dirty = true;
             }
 
@@ -436,6 +721,39 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
                     overlay_visible = false;
                 }
                 if let Some(gpu) = gpu_opt.as_mut() {
+                    let has_req = shared
+                        .lock()
+                        .map(|g| g.screenshot_req.is_some())
+                        .unwrap_or(false);
+                    if has_req {
+                        if let Some(lut) = new_lut {
+                            let _ = gpu.upload_lut(&lut, lut_rev);
+                        }
+                        if !gpu.has_captured_frame {
+                            let _ = gpu.poll_desktop_frame(40);
+                        }
+                        if gpu.has_captured_frame {
+                            fulfill_screenshot_if_claimed(
+                                coord_raw,
+                                &shared,
+                                gpu,
+                                &cfg,
+                                mon_key.is_primary,
+                                start_time.elapsed().as_secs_f32(),
+                            );
+                        } else if mon_key.is_primary {
+                            if let Some(_req) = claim_screenshot_if_mine(
+                                &shared,
+                                gpu.mon_x,
+                                gpu.mon_y,
+                                gpu.width,
+                                gpu.height,
+                                true,
+                            ) {
+                                post_screenshot_error(coord_raw, &shared, "no_frame".to_string());
+                            }
+                        }
+                    }
                     gpu.has_captured_frame = false;
                 }
                 thread::sleep(Duration::from_millis(50));
@@ -472,8 +790,9 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
                 }
                 last_reacquire = Instant::now();
 
-                match build_overlay_and_pipeline(&active_lut, lut_rev) {
-                    Ok((hwnd, p)) => {
+                match build_overlay_and_pipeline(Some(&mon_key.device_name), &active_lut, lut_rev)
+                {
+                    Ok((hwnd, p, _)) => {
                         overlay_hwnd = Some(hwnd);
                         gpu_opt = Some(p);
                         needs_rebuild = false;
@@ -485,9 +804,11 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
                     Err(err) => {
                         rebuild_failures += 1;
                         if desktop_ok && rebuild_failures >= 15 {
-                            if let Ok(mut g) = shared.lock() {
-                                g.last_error = Some(err);
-                                g.fallback_matrix = true;
+                            if mon_key.is_primary {
+                                if let Ok(mut g) = shared.lock() {
+                                    g.last_error = Some(err);
+                                    g.fallback_matrix = true;
+                                }
                             }
                             break;
                         }
@@ -510,7 +831,6 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
                 pending_dirty = true;
             }
 
-            // If device was removed/reset (e.g. GPU TDR / driver update), rebuild pipeline cleanly
             if gpu.device.GetDeviceRemovedReason().is_err() {
                 if overlay_visible {
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -521,7 +841,6 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
                 continue;
             }
 
-            // Re-acquire duplication cleanly when lost (e.g. UAC / Secure Desktop / zapret.bat)
             if duplication_lost {
                 if overlay_visible {
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -567,12 +886,21 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
             let frame_interval = if cfg.fps_cap > 0 {
                 Duration::from_secs_f64(1.0 / (cfg.fps_cap as f64))
             } else {
-                Duration::from_millis(7) // Safe ~144Hz ceiling even when uncapped
+                Duration::from_millis(7)
             };
 
-            // Strict frame-rate pacing BEFORE polling/presenting prevents any GPU feedback spin loop
             let since_present = last_present.elapsed();
             if !pending_dirty && since_present < frame_interval {
+                if gpu.has_captured_frame {
+                    fulfill_screenshot_if_claimed(
+                        coord_raw,
+                        &shared,
+                        gpu,
+                        &cfg,
+                        mon_key.is_primary,
+                        start_time.elapsed().as_secs_f32(),
+                    );
+                }
                 let wait = (frame_interval - since_present).min(Duration::from_millis(16));
                 thread::sleep(wait);
                 continue;
@@ -596,7 +924,6 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
                     continue;
                 }
                 PollResult::Lost => {
-                    // Immediately hide overlay so screen never freezes or turns solid-tinted!
                     if overlay_visible {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         overlay_visible = false;
@@ -638,7 +965,8 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
                         );
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         overlay_visible = true;
-                        let _ = PostMessageW(Some(coord_hwnd), WM_OVERLAY_SHOWN, WPARAM(0), LPARAM(0));
+                        let _ =
+                            PostMessageW(Some(coord_hwnd), WM_OVERLAY_SHOWN, WPARAM(0), LPARAM(0));
                     }
                 } else {
                     if overlay_visible {
@@ -652,6 +980,17 @@ fn run_shader_worker(coord_raw: isize, shared: Arc<Mutex<ShaderShared>>, stop: A
                 }
             } else if !got_new_desktop_frame {
                 thread::sleep(Duration::from_millis(6));
+            }
+
+            if gpu.has_captured_frame {
+                fulfill_screenshot_if_claimed(
+                    coord_raw,
+                    &shared,
+                    gpu,
+                    &cfg,
+                    mon_key.is_primary,
+                    start_time.elapsed().as_secs_f32(),
+                );
             }
         }
 
@@ -672,15 +1011,12 @@ fn pump_window_messages(hwnd: HWND) {
     }
 }
 
-fn find_primary_dxgi_output(
-) -> Result<(i32, i32, u32, u32, IDXGIOutput1, IDXGIAdapter1), String> {
+fn enum_dxgi_outputs(all_monitors: bool) -> Result<Vec<DxgiOutputInfo>, String> {
     unsafe {
         let factory: IDXGIFactory1 =
             CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
         let primary_hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-
-        let mut matched: Option<(i32, i32, u32, u32, IDXGIOutput1, IDXGIAdapter1)> = None;
-        let mut fallback: Option<(i32, i32, u32, u32, IDXGIOutput1, IDXGIAdapter1)> = None;
+        let mut all = Vec::new();
 
         let mut a_idx = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(a_idx) {
@@ -692,28 +1028,53 @@ fn find_primary_dxgi_output(
                             let r = desc.DesktopCoordinates;
                             let w = (r.right - r.left).max(1) as u32;
                             let h = (r.bottom - r.top).max(1) as u32;
-                            let item = (r.left, r.top, w, h, out1, adapter.clone());
-                            if desc.Monitor == primary_hmon {
-                                matched = Some(item);
-                                break;
-                            } else if fallback.is_none() {
-                                fallback = Some(item);
-                            }
+                            let dev_name = String::from_utf16_lossy(&desc.DeviceName)
+                                .trim_end_matches('\0')
+                                .to_string();
+                            all.push(DxgiOutputInfo {
+                                key: MonitorKey {
+                                    device_name: dev_name,
+                                    mon_x: r.left,
+                                    mon_y: r.top,
+                                    mon_w: w,
+                                    mon_h: h,
+                                    is_primary: desc.Monitor == primary_hmon,
+                                },
+                                output1: out1,
+                                adapter: adapter.clone(),
+                            });
                         }
                     }
                 }
                 o_idx += 1;
             }
-            if matched.is_some() {
-                break;
-            }
             a_idx += 1;
         }
 
-        matched
-            .or(fallback)
-            .ok_or_else(|| "No active DXGI display output found".to_string())
+        if all.is_empty() {
+            return Err("No active DXGI display output found".to_string());
+        }
+        if !all.iter().any(|o| o.key.is_primary) {
+            all[0].key.is_primary = true;
+        }
+        if !all_monitors {
+            all.retain(|o| o.key.is_primary);
+        }
+        Ok(all)
     }
+}
+
+fn find_dxgi_output(target_device: Option<&str>) -> Result<DxgiOutputInfo, String> {
+    let mut outputs = enum_dxgi_outputs(true)?;
+    if let Some(name) = target_device {
+        if let Some(pos) = outputs.iter().position(|o| o.key.device_name == name) {
+            return Ok(outputs.swap_remove(pos));
+        }
+    }
+    if let Some(pos) = outputs.iter().position(|o| o.key.is_primary) {
+        return Ok(outputs.swap_remove(pos));
+    }
+    Ok(outputs.swap_remove(0))
 }
 
 fn create_excluded_overlay_window(
@@ -770,6 +1131,7 @@ impl GpuPipeline {
         hwnd: HWND,
         adapter: &IDXGIAdapter1,
         output1: &IDXGIOutput1,
+        device_name: String,
         mon_x: i32,
         mon_y: i32,
         width: u32,
@@ -938,6 +1300,7 @@ impl GpuPipeline {
                 ps_bloom_extract,
                 ps_bloom_blur,
                 ps_composite,
+                device_name,
                 mon_x,
                 mon_y,
                 width,
@@ -988,11 +1351,11 @@ impl GpuPipeline {
                 self.duplication = Some(dup);
                 return Ok(());
             }
-            let (_, _, nw, nh, fresh_out1, _) = find_primary_dxgi_output()?;
-            if nw != self.width || nh != self.height {
+            let fresh = find_dxgi_output(Some(&self.device_name))?;
+            if fresh.key.mon_w != self.width || fresh.key.mon_h != self.height {
                 return Err("display_resized".to_string());
             }
-            self.output1 = fresh_out1;
+            self.output1 = fresh.output1;
             let dup = self
                 .output1
                 .DuplicateOutput(&self.device)
@@ -1057,7 +1420,7 @@ impl GpuPipeline {
         }
     }
 
-    fn render_frame(&self, cfg: &Config, time_sec: f32) -> Result<(), String> {
+    fn render_passes(&self, cfg: &Config, time_sec: f32, target_rtv: &ID3D11RenderTargetView) {
         unsafe {
             let div = self.bloom_divisor.max(2);
             let bw = ((self.width / div).max(64)) as f32;
@@ -1138,12 +1501,12 @@ impl GpuPipeline {
                 }
             }
 
-            // Final Composite Pass -> SwapChain
+            // Final Composite Pass -> target RTV
             self.ctx.OMSetRenderTargets(None, None);
             self.update_cb(cfg, [0.0, 0.0], time_sec);
             self.ctx.RSSetViewports(Some(&[full_vp]));
             self.ctx
-                .OMSetRenderTargets(Some(&[Some(self.swap_rtv.clone())]), None);
+                .OMSetRenderTargets(Some(&[Some(target_rtv.clone())]), None);
             let srvs = [
                 Some(self.desktop_srv.clone()),
                 Some(self.lut_srv.clone()),
@@ -1153,14 +1516,94 @@ impl GpuPipeline {
             self.ctx.PSSetShader(&self.ps_composite, None);
             self.ctx.Draw(3, 0);
 
-            // Unbind SRVs cleanly
             self.ctx.PSSetShaderResources(0, Some(&[None, None, None]));
+            self.ctx.OMSetRenderTargets(None, None);
+        }
+    }
 
+    fn render_frame(&self, cfg: &Config, time_sec: f32) -> Result<(), String> {
+        self.render_passes(cfg, time_sec, &self.swap_rtv);
+        unsafe {
             self.swap_chain
                 .Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
                 .ok()
                 .map_err(|e| format!("Present: {e}"))?;
             Ok(())
+        }
+    }
+
+    fn capture_screenshot_rgb(&self, cfg: &Config, time_sec: f32) -> Result<Vec<u8>, String> {
+        unsafe {
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: self.width,
+                Height: self.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..zeroed()
+            };
+            let mut rt_tex_opt = None;
+            self.device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex_opt))
+                .map_err(|e| format!("CreateTexture2D shot rt: {e}"))?;
+            let rt_tex = rt_tex_opt.ok_or("Missing shot rt_tex")?;
+
+            let mut rtv_opt = None;
+            self.device
+                .CreateRenderTargetView(&rt_tex, None, Some(&mut rtv_opt))
+                .map_err(|e| format!("CreateRTV shot: {e}"))?;
+            let shot_rtv = rtv_opt.ok_or("Missing shot rtv")?;
+
+            let stg_desc = D3D11_TEXTURE2D_DESC {
+                Width: self.width,
+                Height: self.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..zeroed()
+            };
+            let mut stg_opt = None;
+            self.device
+                .CreateTexture2D(&stg_desc, None, Some(&mut stg_opt))
+                .map_err(|e| format!("CreateTexture2D shot staging: {e}"))?;
+            let staging = stg_opt.ok_or("Missing shot staging")?;
+
+            self.render_passes(cfg, time_sec, &shot_rtv);
+            self.ctx.CopyResource(&staging, &rt_tex);
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map screenshot staging: {e}"))?;
+
+            let w = self.width as usize;
+            let h = self.height as usize;
+            let pitch = mapped.RowPitch as usize;
+            let base = mapped.pData as *const u8;
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            for y in 0..h {
+                let row = std::slice::from_raw_parts(base.add(y * pitch), w * 4);
+                for px in row.chunks_exact(4) {
+                    rgb.push(px[2]);
+                    rgb.push(px[1]);
+                    rgb.push(px[0]);
+                }
+            }
+            self.ctx.Unmap(&staging, 0);
+            Ok(rgb)
         }
     }
 

@@ -25,6 +25,8 @@ pub mod tray_cmd {
     pub const TOGGLE_ENABLED: u32 = 2001;
     pub const TOGGLE_HUD: u32 = 2002;
     pub const TOGGLE_SPLIT: u32 = 2003;
+    pub const TAKE_SHOT: u32 = 2004;
+    pub const TAKE_SPLIT_SHOT: u32 = 2005;
     pub const ENGINE_SHADER: u32 = 2010;
     pub const ENGINE_MATRIX: u32 = 2011;
     pub const QUALITY_LOW: u32 = 2012;
@@ -36,6 +38,7 @@ pub mod tray_cmd {
     pub const RELOAD_LUTS: u32 = 2021;
     pub const OPEN_CONFIG: u32 = 2022;
     pub const TOGGLE_AUTOSTART: u32 = 2023;
+    pub const TOGGLE_ALL_MONITORS: u32 = 2024;
     pub const EXIT: u32 = 2099;
     pub const PRESET_BASE: u32 = 2100;
 }
@@ -195,6 +198,14 @@ pub fn show_tray_menu(
         add_item(menu, tray_cmd::TOGGLE_ENABLED, s.tray_enable, Some(cfg.enabled));
         add_item(menu, tray_cmd::TOGGLE_HUD, s.tray_hud, Some(hud_visible));
         add_item(menu, tray_cmd::TOGGLE_SPLIT, s.tray_split, Some(cfg.split_preview));
+        add_item(menu, tray_cmd::TAKE_SHOT, s.tray_shot, None);
+        add_item(menu, tray_cmd::TAKE_SPLIT_SHOT, s.tray_shot_split, None);
+        add_item(
+            menu,
+            tray_cmd::TOGGLE_ALL_MONITORS,
+            s.tray_all_monitors,
+            Some(cfg.all_monitors),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         if let Ok(preset_sub) = CreatePopupMenu() {

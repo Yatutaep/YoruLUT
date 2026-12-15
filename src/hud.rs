@@ -1,3 +1,4 @@
+use crate::automation::TimeSlot;
 use crate::config::Config;
 use crate::d2d::{
     draw_text, fill_gradient_rounded, fill_rounded, stroke_gradient_rounded, stroke_rounded,
@@ -38,6 +39,16 @@ pub enum HudTab {
     FxAndLut = 0,
     ColorLab = 1,
     Quality = 2,
+    Auto = 3,
+}
+
+pub struct AutoHudView<'a> {
+    pub fg_exe: Option<&'a str>,
+    pub fg_excluded: bool,
+    pub on_battery: bool,
+    pub time_slot: TimeSlot,
+    pub monitor_count: usize,
+    pub bypass_reason: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +120,7 @@ pub enum HudCommand {
     TabFx,
     TabColor,
     TabQuality,
+    TabAuto,
     NewCustomPreset,
     SaveCustomPreset,
     RenameCustomPreset,
@@ -123,6 +135,19 @@ pub enum HudCommand {
     ToggleProtectCenter,
     ToggleShowHudStart,
     ToggleAutostart,
+    TakeScreenshot,
+    TakeSplitScreenshot,
+    OpenScreenshotsFolder,
+    ToggleAllMonitors,
+    TogglePauseFullscreen,
+    ToggleAppRules,
+    ToggleBatterySaver,
+    ToggleFgExcluded,
+    OpenConfigFile,
+    ToggleSchedule,
+    CycleDayPreset,
+    CycleEveningPreset,
+    CycleNightPreset,
     ExitApp,
     SelectPreset(usize),
 }
@@ -252,7 +277,7 @@ impl HudWindow {
             let raw = Arc::into_raw(Arc::clone(&input)) as isize;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw);
 
-            let canvas = LayeredCanvas::new(504, 690)?;
+            let canvas = LayeredCanvas::new(536, 780)?;
             Some(Self {
                 hwnd,
                 canvas,
@@ -341,6 +366,7 @@ impl HudWindow {
         presets: &[LutPresetInfo],
         base_lut_label: &str,
         autostart_enabled: bool,
+        auto_view: &AutoHudView<'_>,
     ) {
         if !self.visible {
             return;
@@ -369,7 +395,7 @@ impl HudWindow {
         let s = strings(lang);
 
         let pad = (16.0 * scale).round();
-        let card_w = (472.0 * scale).round();
+        let card_w = (500.0 * scale).round();
         let show_count = presets.len().clamp(1, 15);
         let preset_rows = show_count.div_ceil(3);
         let presets_h = (preset_rows as f32) * (28.0 * scale)
@@ -380,6 +406,7 @@ impl HudWindow {
             HudTab::FxAndLut => 8.0 * (28.0 * scale),
             HudTab::ColorLab => 32.0 * scale + 8.0 * (28.0 * scale),
             HudTab::Quality => 3.0 * (30.0 * scale) + 6.0 * (28.0 * scale),
+            HudTab::Auto => 280.0 * scale,
         };
         let card_h = (184.0 * scale + presets_h + custom_bar_h + tabs_h + body_h).round();
         let win_w = (card_w + pad * 2.0) as i32;
@@ -464,7 +491,7 @@ impl HudWindow {
                     &fonts.header,
                     ix,
                     cy,
-                    195.0 * scale,
+                    172.0 * scale,
                     hdr_h,
                     text,
                 );
@@ -602,6 +629,47 @@ impl HudWindow {
                     cmd: HudCommand::ToggleLang,
                 });
 
+                // Quick Screenshot pill
+                let shot_w = 48.0 * scale;
+                let shot_x = lang_x - shot_w - 6.0 * scale;
+                let shot_hov = hov_btn == Some(HudCommand::TakeScreenshot);
+                fill_rounded(
+                    rt,
+                    shot_x,
+                    close_y,
+                    shot_w,
+                    close_sz,
+                    7.0 * scale,
+                    if shot_hov { surface_hi } else { surface },
+                );
+                stroke_rounded(
+                    rt,
+                    shot_x,
+                    close_y,
+                    shot_w,
+                    close_sz,
+                    7.0 * scale,
+                    1.0,
+                    cyan.with_alpha(if shot_hov { 0.85 } else { 0.35 }),
+                );
+                draw_text(
+                    rt,
+                    s.btn_shot_hdr,
+                    &fonts.pill,
+                    shot_x,
+                    close_y,
+                    shot_w,
+                    close_sz,
+                    text,
+                );
+                buttons.push(ButtonZone {
+                    x: shot_x,
+                    y: close_y,
+                    w: shot_w,
+                    h: close_sz,
+                    cmd: HudCommand::TakeScreenshot,
+                });
+
                 cy += hdr_h + 10.0 * scale;
 
                 // Section header + status notice
@@ -611,7 +679,7 @@ impl HudWindow {
                     &fonts.section,
                     ix,
                     cy,
-                    iw * 0.56,
+                    iw * 0.52,
                     16.0 * scale,
                     muted,
                 );
@@ -620,11 +688,23 @@ impl HudWindow {
                         rt,
                         msg,
                         &fonts.mono_right,
-                        ix + iw * 0.52,
+                        ix + iw * 0.50,
                         cy,
-                        iw * 0.48,
+                        iw * 0.50,
                         16.0 * scale,
                         amber,
+                    );
+                } else if let Some(reason) = auto_view.bypass_reason {
+                    let bmsg = format!("{}: {}", s.a_paused_prefix, reason);
+                    draw_text(
+                        rt,
+                        &bmsg,
+                        &fonts.mono_right,
+                        ix + iw * 0.50,
+                        cy,
+                        iw * 0.50,
+                        16.0 * scale,
+                        peach,
                     );
                 }
                 cy += 20.0 * scale;
@@ -773,14 +853,15 @@ impl HudWindow {
 
                 cy += custom_bar_h + 6.0 * scale;
 
-                // 3-Tab Switcher
+                // 4-Tab Switcher
                 let tab_gap = 6.0 * scale;
-                let tab_w = (iw - tab_gap * 2.0) / 3.0;
+                let tab_w = (iw - tab_gap * 3.0) / 4.0;
                 let tab_h = 26.0 * scale;
                 for (idx, (tab, cmd, title)) in [
                     (HudTab::FxAndLut, HudCommand::TabFx, s.tab_fx),
                     (HudTab::ColorLab, HudCommand::TabColor, s.tab_color),
                     (HudTab::Quality, HudCommand::TabQuality, s.tab_quality),
+                    (HudTab::Auto, HudCommand::TabAuto, s.tab_auto),
                 ]
                 .into_iter()
                 .enumerate()
@@ -1007,6 +1088,306 @@ impl HudWindow {
                         });
                     }
                     cy += 30.0 * scale;
+                } else if active_tab == HudTab::Auto {
+                    let row_h = 25.0 * scale;
+                    let gap = 6.0 * scale;
+
+                    draw_text(rt, s.a_capture_hdr, &fonts.section, ix, cy, iw, 16.0 * scale, muted);
+                    cy += 18.0 * scale;
+
+                    // Capture Row 1: All/Primary monitors + Screenshot
+                    let half_w = (iw - gap) * 0.5;
+                    let mon_lbl = if cfg.all_monitors {
+                        format!("{} ({})", s.a_monitors_all, auto_view.monitor_count)
+                    } else {
+                        s.a_monitors_primary.to_string()
+                    };
+                    for (ci, (cmd, txt, lit)) in [
+                        (HudCommand::ToggleAllMonitors, mon_lbl, cfg.all_monitors),
+                        (HudCommand::TakeScreenshot, s.a_take_shot.to_string(), false),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let bx = ix + (ci as f32) * (half_w + gap);
+                        let is_hov = hov_btn == Some(cmd);
+                        fill_rounded(
+                            rt,
+                            bx,
+                            cy,
+                            half_w,
+                            row_h,
+                            7.0 * scale,
+                            if lit || is_hov { surface_hi } else { surface },
+                        );
+                        if lit {
+                            stroke_rounded(rt, bx, cy, half_w, row_h, 7.0 * scale, 1.0, cyan.with_alpha(0.65));
+                        } else if ci == 1 {
+                            stroke_rounded(rt, bx, cy, half_w, row_h, 7.0 * scale, 1.0, peach.with_alpha(0.55));
+                        }
+                        draw_text(
+                            rt,
+                            &txt,
+                            &fonts.pill,
+                            bx + 4.0 * scale,
+                            cy,
+                            half_w - 8.0 * scale,
+                            row_h,
+                            if lit { cyan } else if ci == 1 { peach } else { text },
+                        );
+                        buttons.push(ButtonZone { x: bx, y: cy, w: half_w, h: row_h, cmd });
+                    }
+                    cy += 30.0 * scale;
+
+                    // Capture Row 2: Split screenshot + screenshots/ folder
+                    for (ci, (cmd, txt)) in [
+                        (HudCommand::TakeSplitScreenshot, s.a_take_split_shot),
+                        (HudCommand::OpenScreenshotsFolder, s.a_open_shots),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let bx = ix + (ci as f32) * (half_w + gap);
+                        let is_hov = hov_btn == Some(cmd);
+                        fill_rounded(
+                            rt,
+                            bx,
+                            cy,
+                            half_w,
+                            row_h,
+                            7.0 * scale,
+                            if is_hov { surface_hi } else { surface },
+                        );
+                        draw_text(rt, txt, &fonts.pill, bx + 4.0 * scale, cy, half_w - 8.0 * scale, row_h, text);
+                        buttons.push(ButtonZone { x: bx, y: cy, w: half_w, h: row_h, cmd });
+                    }
+                    cy += 32.0 * scale;
+
+                    // Rules Section
+                    draw_text(rt, s.a_rules_hdr, &fonts.section, ix, cy, iw, 16.0 * scale, muted);
+                    cy += 18.0 * scale;
+
+                    let tri_w = (iw - gap * 2.0) / 3.0;
+                    for (ti, (cmd, lbl, on)) in [
+                        (HudCommand::TogglePauseFullscreen, s.a_pause_fs, cfg.pause_on_fullscreen),
+                        (HudCommand::ToggleAppRules, s.a_app_rules, cfg.app_rules_enabled),
+                        (HudCommand::ToggleBatterySaver, s.a_battery, cfg.battery_saver),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let bx = ix + (ti as f32) * (tri_w + gap);
+                        let is_hov = hov_btn == Some(cmd);
+                        fill_rounded(
+                            rt,
+                            bx,
+                            cy,
+                            tri_w,
+                            row_h,
+                            7.0 * scale,
+                            if on || is_hov { surface_hi } else { surface },
+                        );
+                        if on {
+                            stroke_rounded(rt, bx, cy, tri_w, row_h, 7.0 * scale, 1.0, cyan.with_alpha(0.65));
+                        }
+                        draw_text(
+                            rt,
+                            lbl,
+                            &fonts.pill,
+                            bx + 4.0 * scale,
+                            cy,
+                            tri_w - 8.0 * scale,
+                            row_h,
+                            if on { cyan } else { muted },
+                        );
+                        buttons.push(ButtonZone { x: bx, y: cy, w: tri_w, h: row_h, cmd });
+                    }
+                    cy += 30.0 * scale;
+
+                    // Foreground quick-exclude + open config.toml
+                    let left_w = iw * 0.64;
+                    let right_w = iw - left_w - gap;
+                    let fg_lbl = if let Some(exe) = auto_view.fg_exe {
+                        if auto_view.fg_excluded {
+                            format!("{}: {}", s.a_exclude_rem, exe)
+                        } else {
+                            format!("{}: {}", s.a_exclude_add, exe)
+                        }
+                    } else {
+                        s.a_exclude_none.to_string()
+                    };
+                    let fg_hov = hov_btn == Some(HudCommand::ToggleFgExcluded);
+                    fill_rounded(
+                        rt,
+                        ix,
+                        cy,
+                        left_w,
+                        row_h,
+                        7.0 * scale,
+                        if fg_hov || auto_view.fg_excluded { surface_hi } else { surface },
+                    );
+                    if auto_view.fg_excluded {
+                        stroke_rounded(rt, ix, cy, left_w, row_h, 7.0 * scale, 1.0, magenta.with_alpha(0.65));
+                    }
+                    draw_text(
+                        rt,
+                        &fg_lbl,
+                        &fonts.pill,
+                        ix + 6.0 * scale,
+                        cy,
+                        left_w - 12.0 * scale,
+                        row_h,
+                        if auto_view.fg_excluded { magenta } else if auto_view.fg_exe.is_some() { text } else { muted },
+                    );
+                    buttons.push(ButtonZone {
+                        x: ix,
+                        y: cy,
+                        w: left_w,
+                        h: row_h,
+                        cmd: HudCommand::ToggleFgExcluded,
+                    });
+
+                    let cfg_x = ix + left_w + gap;
+                    let cfg_hov = hov_btn == Some(HudCommand::OpenConfigFile);
+                    fill_rounded(rt, cfg_x, cy, right_w, row_h, 7.0 * scale, if cfg_hov { surface_hi } else { surface });
+                    draw_text(rt, s.a_open_cfg, &fonts.pill, cfg_x + 4.0 * scale, cy, right_w - 8.0 * scale, row_h, text);
+                    buttons.push(ButtonZone {
+                        x: cfg_x,
+                        y: cy,
+                        w: right_w,
+                        h: row_h,
+                        cmd: HudCommand::OpenConfigFile,
+                    });
+                    cy += 32.0 * scale;
+
+                    // Schedule section
+                    draw_text(rt, s.a_sched_hdr, &fonts.section, ix, cy, iw, 16.0 * scale, muted);
+                    cy += 18.0 * scale;
+
+                    let s_left_w = iw * 0.45;
+                    let s_right_w = iw - s_left_w - gap;
+                    let sched_hov = hov_btn == Some(HudCommand::ToggleSchedule);
+                    fill_rounded(
+                        rt,
+                        ix,
+                        cy,
+                        s_left_w,
+                        row_h,
+                        7.0 * scale,
+                        if cfg.schedule_enabled || sched_hov { surface_hi } else { surface },
+                    );
+                    if cfg.schedule_enabled {
+                        stroke_rounded(rt, ix, cy, s_left_w, row_h, 7.0 * scale, 1.0, cyan.with_alpha(0.7));
+                    }
+                    draw_text(
+                        rt,
+                        if cfg.schedule_enabled { s.a_sched_on } else { s.a_sched_off },
+                        &fonts.pill,
+                        ix + 4.0 * scale,
+                        cy,
+                        s_left_w - 8.0 * scale,
+                        row_h,
+                        if cfg.schedule_enabled { cyan } else { muted },
+                    );
+                    buttons.push(ButtonZone {
+                        x: ix,
+                        y: cy,
+                        w: s_left_w,
+                        h: row_h,
+                        cmd: HudCommand::ToggleSchedule,
+                    });
+
+                    let slot_lbl = match auto_view.time_slot {
+                        TimeSlot::Day => s.a_slot_day,
+                        TimeSlot::Evening => s.a_slot_eve,
+                        TimeSlot::Night => s.a_slot_night,
+                    };
+                    let pwr_lbl = if auto_view.on_battery { s.a_power_bat } else { s.a_power_ac };
+                    let info_txt = format!("{} · {}", slot_lbl, pwr_lbl);
+                    fill_rounded(rt, ix + s_left_w + gap, cy, s_right_w, row_h, 7.0 * scale, surface.with_alpha(0.55));
+                    draw_text(
+                        rt,
+                        &info_txt,
+                        &fonts.pill,
+                        ix + s_left_w + gap + 4.0 * scale,
+                        cy,
+                        s_right_w - 8.0 * scale,
+                        row_h,
+                        amber,
+                    );
+                    cy += 30.0 * scale;
+
+                    let find_name = |id: &str| -> String {
+                        presets
+                            .iter()
+                            .find(|p| p.id == id)
+                            .map(|p| {
+                                if p.kind == PresetKind::Custom {
+                                    format!("★ {}", p.display_name)
+                                } else {
+                                    p.display_name.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| id.to_string())
+                    };
+                    let slot_rows = [
+                        (
+                            HudCommand::CycleDayPreset,
+                            format!("{} ({:02}:00)", s.a_slot_day, cfg.day_start_hour),
+                            find_name(&cfg.day_preset),
+                            auto_view.time_slot == TimeSlot::Day,
+                        ),
+                        (
+                            HudCommand::CycleEveningPreset,
+                            format!("{} ({:02}:00)", s.a_slot_eve, cfg.evening_start_hour),
+                            find_name(&cfg.evening_preset),
+                            auto_view.time_slot == TimeSlot::Evening,
+                        ),
+                        (
+                            HudCommand::CycleNightPreset,
+                            format!("{} ({:02}:00)", s.a_slot_night, cfg.night_start_hour),
+                            find_name(&cfg.night_preset),
+                            auto_view.time_slot == TimeSlot::Night,
+                        ),
+                    ];
+                    let srow_h = 22.0 * scale;
+                    for (cmd, left_lbl, right_lbl, is_cur) in slot_rows {
+                        let is_hov = hov_btn == Some(cmd);
+                        fill_rounded(
+                            rt,
+                            ix,
+                            cy,
+                            iw,
+                            srow_h,
+                            6.0 * scale,
+                            if is_hov { surface_hi } else { surface },
+                        );
+                        if is_cur && cfg.schedule_enabled {
+                            stroke_rounded(rt, ix, cy, iw, srow_h, 6.0 * scale, 1.0, cyan.with_alpha(0.55));
+                        }
+                        draw_text(
+                            rt,
+                            &left_lbl,
+                            &fonts.label,
+                            ix + 8.0 * scale,
+                            cy,
+                            150.0 * scale,
+                            srow_h,
+                            if is_cur { amber } else { muted },
+                        );
+                        draw_text(
+                            rt,
+                            &right_lbl,
+                            &fonts.mono_right,
+                            ix + 160.0 * scale,
+                            cy,
+                            iw - 168.0 * scale,
+                            srow_h,
+                            if is_cur && cfg.schedule_enabled { cyan } else { text },
+                        );
+                        buttons.push(ButtonZone { x: ix, y: cy, w: iw, h: srow_h, cmd });
+                        cy += 24.0 * scale;
+                    }
                 }
 
                 // Sliders for active tab
@@ -1198,6 +1579,7 @@ impl HudWindow {
                                 None,
                             ),
                         ],
+                        HudTab::Auto => Vec::new(),
                     };
 
                 let label_w = 134.0 * scale;
@@ -1455,6 +1837,7 @@ fn encode_cmd(cmd: HudCommand) -> usize {
         HudCommand::TabFx => 9,
         HudCommand::TabColor => 10,
         HudCommand::TabQuality => 11,
+        HudCommand::TabAuto => 27,
         HudCommand::NewCustomPreset => 12,
         HudCommand::SaveCustomPreset => 13,
         HudCommand::RenameCustomPreset => 14,
@@ -1470,6 +1853,19 @@ fn encode_cmd(cmd: HudCommand) -> usize {
         HudCommand::ToggleShowHudStart => 24,
         HudCommand::ToggleAutostart => 25,
         HudCommand::ExitApp => 26,
+        HudCommand::TakeScreenshot => 28,
+        HudCommand::TakeSplitScreenshot => 29,
+        HudCommand::OpenScreenshotsFolder => 30,
+        HudCommand::ToggleAllMonitors => 31,
+        HudCommand::TogglePauseFullscreen => 32,
+        HudCommand::ToggleAppRules => 33,
+        HudCommand::ToggleBatterySaver => 34,
+        HudCommand::ToggleFgExcluded => 35,
+        HudCommand::OpenConfigFile => 36,
+        HudCommand::ToggleSchedule => 37,
+        HudCommand::CycleDayPreset => 38,
+        HudCommand::CycleEveningPreset => 39,
+        HudCommand::CycleNightPreset => 40,
         HudCommand::SelectPreset(i) => 100 + i,
     }
 }
@@ -1487,6 +1883,7 @@ pub fn decode_cmd(v: usize) -> Option<HudCommand> {
         9 => Some(HudCommand::TabFx),
         10 => Some(HudCommand::TabColor),
         11 => Some(HudCommand::TabQuality),
+        27 => Some(HudCommand::TabAuto),
         12 => Some(HudCommand::NewCustomPreset),
         13 => Some(HudCommand::SaveCustomPreset),
         14 => Some(HudCommand::RenameCustomPreset),
@@ -1502,6 +1899,19 @@ pub fn decode_cmd(v: usize) -> Option<HudCommand> {
         24 => Some(HudCommand::ToggleShowHudStart),
         25 => Some(HudCommand::ToggleAutostart),
         26 => Some(HudCommand::ExitApp),
+        28 => Some(HudCommand::TakeScreenshot),
+        29 => Some(HudCommand::TakeSplitScreenshot),
+        30 => Some(HudCommand::OpenScreenshotsFolder),
+        31 => Some(HudCommand::ToggleAllMonitors),
+        32 => Some(HudCommand::TogglePauseFullscreen),
+        33 => Some(HudCommand::ToggleAppRules),
+        34 => Some(HudCommand::ToggleBatterySaver),
+        35 => Some(HudCommand::ToggleFgExcluded),
+        36 => Some(HudCommand::OpenConfigFile),
+        37 => Some(HudCommand::ToggleSchedule),
+        38 => Some(HudCommand::CycleDayPreset),
+        39 => Some(HudCommand::CycleEveningPreset),
+        40 => Some(HudCommand::CycleNightPreset),
         100..=199 => Some(HudCommand::SelectPreset(v - 100)),
         _ => None,
     }

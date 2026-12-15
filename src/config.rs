@@ -195,6 +195,41 @@ impl Default for CustomPreset {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct AppPresetRule {
+    pub exe: String,
+    pub preset: String,
+}
+
+impl Default for AppPresetRule {
+    fn default() -> Self {
+        Self {
+            exe: String::new(),
+            preset: "cyberpunk_edgerunners".to_string(),
+        }
+    }
+}
+
+pub fn default_excluded_apps() -> Vec<String> {
+    [
+        "photoshop.exe",
+        "lightroom.exe",
+        "resolve.exe",
+        "afterfx.exe",
+        "premiere.exe",
+        "figma.exe",
+        "krita.exe",
+        "blender.exe",
+        "vlc.exe",
+        "mpv.exe",
+        "mpc-hc64.exe",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Config {
     pub enabled: bool,
     pub language: String,       // "ru" or "en"
@@ -202,6 +237,7 @@ pub struct Config {
     pub quality_preset: String, // "low", "medium", "ultra", "custom"
     pub bloom_quality: u8,      // 0 = 1/8, 1 = 1/4, 2 = 1/2 + double blur
     pub protect_center_text: bool,
+    pub all_monitors: bool,
     pub preset: String,
     #[serde(flatten)]
     pub grade: GradeSettings,
@@ -209,6 +245,21 @@ pub struct Config {
     pub split_pos: f32,
     pub show_hud_on_start: bool,
     pub fps_cap: u32, // 30, 60, 120, 144, 0 (uncapped)
+
+    // Smart automation (v0.2.0)
+    pub pause_on_fullscreen: bool,
+    pub app_rules_enabled: bool,
+    pub excluded_apps: Vec<String>,
+    pub app_presets: Vec<AppPresetRule>,
+    pub schedule_enabled: bool,
+    pub day_start_hour: u8,
+    pub evening_start_hour: u8,
+    pub night_start_hour: u8,
+    pub day_preset: String,
+    pub evening_preset: String,
+    pub night_preset: String,
+    pub battery_saver: bool,
+
     pub custom_presets: Vec<CustomPreset>,
 }
 
@@ -221,12 +272,25 @@ impl Default for Config {
             quality_preset: "medium".to_string(),
             bloom_quality: 1,
             protect_center_text: true,
+            all_monitors: true,
             preset: "cyberpunk_edgerunners".to_string(),
             grade: GradeSettings::for_builtin("cyberpunk_edgerunners"),
             split_preview: false,
             split_pos: 0.5,
             show_hud_on_start: true,
             fps_cap: 60,
+            pause_on_fullscreen: false,
+            app_rules_enabled: false,
+            excluded_apps: default_excluded_apps(),
+            app_presets: Vec::new(),
+            schedule_enabled: false,
+            day_start_hour: 7,
+            evening_start_hour: 18,
+            night_start_hour: 22,
+            day_preset: "miku_twilight_neon".to_string(),
+            evening_preset: "cyberpunk_edgerunners".to_string(),
+            night_preset: "blade_runner_2049".to_string(),
+            battery_saver: true,
             custom_presets: Vec::new(),
         }
     }
@@ -421,6 +485,47 @@ impl Config {
         } else {
             self.engine = "matrix".to_string();
         }
+        self.day_start_hour %= 24;
+        self.evening_start_hour %= 24;
+        self.night_start_hour %= 24;
+        if self.day_preset.is_empty() {
+            self.day_preset = "miku_twilight_neon".to_string();
+        }
+        if self.evening_preset.is_empty() {
+            self.evening_preset = "cyberpunk_edgerunners".to_string();
+        }
+        if self.night_preset.is_empty() {
+            self.night_preset = "blade_runner_2049".to_string();
+        }
+    }
+
+    pub fn is_app_excluded(&self, exe_name: &str) -> bool {
+        self.excluded_apps
+            .iter()
+            .any(|p| crate::automation::matches_app_pattern(exe_name, p))
+    }
+
+    /// Toggles `exe_name` in `excluded_apps`. Returns `true` if added, `false` if removed.
+    pub fn toggle_excluded_app(&mut self, exe_name: &str) -> bool {
+        let trimmed = exe_name.trim();
+        if let Some(pos) = self
+            .excluded_apps
+            .iter()
+            .position(|p| crate::automation::matches_app_pattern(trimmed, p))
+        {
+            self.excluded_apps.remove(pos);
+            false
+        } else {
+            self.excluded_apps.push(trimmed.to_ascii_lowercase());
+            true
+        }
+    }
+
+    pub fn find_app_preset(&self, exe_name: &str) -> Option<&str> {
+        self.app_presets
+            .iter()
+            .find(|r| crate::automation::matches_app_pattern(exe_name, &r.exe))
+            .map(|r| r.preset.as_str())
     }
 
     pub fn primary_config_path() -> PathBuf {
@@ -532,5 +637,25 @@ mod tests {
 
         assert!(cfg.delete_active_custom_preset());
         assert!(cfg.custom_presets.is_empty());
+    }
+
+    #[test]
+    fn automation_rules_and_exclusions_work() {
+        let mut cfg = Config::default();
+        assert!(cfg.is_app_excluded("Photoshop.exe"));
+        assert!(!cfg.is_app_excluded("notepad.exe"));
+        assert!(cfg.toggle_excluded_app("Notepad.exe"));
+        assert!(cfg.is_app_excluded("notepad.exe"));
+        assert!(!cfg.toggle_excluded_app("notepad.exe"));
+        assert!(!cfg.is_app_excluded("notepad.exe"));
+
+        cfg.app_presets.push(AppPresetRule {
+            exe: "cyberpunk".to_string(),
+            preset: "night_city_2077".to_string(),
+        });
+        assert_eq!(
+            cfg.find_app_preset("Cyberpunk2077.exe"),
+            Some("night_city_2077")
+        );
     }
 }

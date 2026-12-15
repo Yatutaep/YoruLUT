@@ -1,20 +1,26 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod automation;
 mod config;
 mod d2d;
 mod hud;
 mod i18n;
 mod lut;
 mod matrix_engine;
+mod png;
 mod prompt;
 mod shader_engine;
 mod tray;
 
+use crate::automation::{
+    is_on_battery, local_timestamp, probe_foreground_window, schedule_preset_for_slot,
+    time_slot_for_hour, TimeSlot,
+};
 use crate::config::Config;
 use crate::d2d::{to_wide, D2dContext};
 use crate::hud::{
-    decode_cmd, HudCommand, HudTab, HudWindow, SliderId, WM_HUD_COMMAND, WM_HUD_REDRAW,
-    WM_HUD_SLIDER,
+    decode_cmd, AutoHudView, HudCommand, HudTab, HudWindow, SliderId, WM_HUD_COMMAND,
+    WM_HUD_REDRAW, WM_HUD_SLIDER,
 };
 use crate::i18n::{strings, Lang};
 use crate::lut::{
@@ -23,13 +29,13 @@ use crate::lut::{
 };
 use crate::matrix_engine::MatrixEngine;
 use crate::prompt::prompt_preset_name;
-use crate::shader_engine::{ShaderController, WM_OVERLAY_SHOWN};
+use crate::shader_engine::{ShaderController, WM_OVERLAY_SHOWN, WM_SCREENSHOT_SAVED};
 use crate::tray::{show_tray_menu, tray_cmd, TrayIcon, WM_TRAY_CALLBACK};
 use std::cell::RefCell;
 use std::mem::zeroed;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{
-    FreeLibrary, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+    FreeLibrary, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
@@ -47,10 +53,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, HWND_MESSAGE, MSG,
-    SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage,
+    HWND_MESSAGE, MSG, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCSTR, PCWSTR};
 
@@ -61,12 +67,14 @@ const HK_HUD: i32 = 2;
 const HK_SPLIT: i32 = 3;
 const HK_NEXT: i32 = 4;
 const HK_QUIT: i32 = 5;
+const HK_SHOT: i32 = 6;
 
 struct AppState {
     coord_hwnd: HWND,
     cfg: Config,
     cfg_path: PathBuf,
     luts_dir: PathBuf,
+    screenshots_dir: PathBuf,
     presets: Vec<LutPresetInfo>,
     base_luts: Vec<LutPresetInfo>,
     active_lut: Lut3D,
@@ -78,20 +86,41 @@ struct AppState {
     dirty_save: bool,
     fallback_checked: bool,
     notice_ticks: u8,
+    fg_exe: Option<String>,
+    on_battery: bool,
+    bypass_reason: Option<String>,
+    time_slot: TimeSlot,
+    last_schedule_slot: Option<TimeSlot>,
+    last_app_rule_preset: Option<String>,
+    pre_app_preset: Option<String>,
+    last_monitor_count: usize,
 }
 
 impl AppState {
+    fn effective_config(&self) -> Config {
+        let mut eff = self.cfg.clone();
+        if self.bypass_reason.is_some() {
+            eff.enabled = false;
+        }
+        if self.cfg.battery_saver && self.on_battery && (eff.fps_cap == 0 || eff.fps_cap > 30) {
+            eff.fps_cap = 30;
+        }
+        eff
+    }
+
     fn sync_engines(&mut self) {
-        self.shader.update_config(&self.cfg);
-        self.matrix.apply(&self.cfg, &self.active_lut);
+        let eff = self.effective_config();
+        self.shader.update_config(&eff);
+        self.matrix.apply(&eff, &self.active_lut);
     }
 
     fn ensure_shader_started(&mut self) {
         self.fallback_checked = false;
         if !self.shader.is_alive() {
+            let eff = self.effective_config();
             self.shader = ShaderController::start(
                 self.coord_hwnd,
-                self.cfg.clone(),
+                eff,
                 self.active_lut.clone(),
             );
         }
@@ -112,8 +141,27 @@ impl AppState {
     fn render_hud(&mut self) {
         let base_lbl = self.base_lut_label();
         let auto = is_autostart_enabled();
-        self.hud
-            .render(&self.d2d, &self.cfg, &self.presets, &base_lbl, auto);
+        let fg_excl = self
+            .fg_exe
+            .as_deref()
+            .map(|e| self.cfg.is_app_excluded(e))
+            .unwrap_or(false);
+        let auto_view = AutoHudView {
+            fg_exe: self.fg_exe.as_deref(),
+            fg_excluded: fg_excl,
+            on_battery: self.on_battery,
+            time_slot: self.time_slot,
+            monitor_count: self.shader.active_monitor_count(),
+            bypass_reason: self.bypass_reason.as_deref(),
+        };
+        self.hud.render(
+            &self.d2d,
+            &self.cfg,
+            &self.presets,
+            &base_lbl,
+            auto,
+            &auto_view,
+        );
     }
 
     fn set_notice(&mut self, msg: impl Into<String>) {
@@ -121,13 +169,198 @@ impl AppState {
         self.notice_ticks = 6;
     }
 
-    fn select_preset_by_id(&mut self, id: &str) {
+    fn apply_preset_runtime(&mut self, id: &str) {
         self.cfg.apply_preset(id);
         self.active_lut = resolve_lut(&self.cfg.grade.base_lut, &self.luts_dir);
         self.shader.set_lut(self.active_lut.clone());
         self.sync_engines();
+    }
+
+    fn select_preset_by_id(&mut self, id: &str) {
+        self.last_app_rule_preset = None;
+        self.pre_app_preset = None;
+        self.apply_preset_runtime(id);
         self.dirty_save = true;
         self.render_hud();
+    }
+
+    fn cycle_schedule_preset(&mut self, slot: TimeSlot) {
+        if self.presets.is_empty() {
+            return;
+        }
+        let cur_id = match slot {
+            TimeSlot::Day => &self.cfg.day_preset,
+            TimeSlot::Evening => &self.cfg.evening_preset,
+            TimeSlot::Night => &self.cfg.night_preset,
+        };
+        let cur_idx = self
+            .presets
+            .iter()
+            .position(|p| p.id == *cur_id)
+            .unwrap_or(0);
+        let next_id = self.presets[(cur_idx + 1) % self.presets.len()].id.clone();
+        match slot {
+            TimeSlot::Day => self.cfg.day_preset = next_id.clone(),
+            TimeSlot::Evening => self.cfg.evening_preset = next_id.clone(),
+            TimeSlot::Night => self.cfg.night_preset = next_id.clone(),
+        }
+        if self.cfg.schedule_enabled && self.time_slot == slot {
+            self.apply_preset_runtime(&next_id);
+        }
+        self.dirty_save = true;
+        self.render_hud();
+    }
+
+    fn take_screenshot(&mut self, split_override: Option<bool>) {
+        if !self.shader.is_alive() {
+            let s = strings(Lang::from_str(&self.cfg.language));
+            self.set_notice(s.notice_shot_err);
+            self.render_hud();
+            return;
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let ts = local_timestamp();
+        let suffix = if split_override == Some(true) {
+            "_split"
+        } else {
+            ""
+        };
+        let fname = format!(
+            "yorulut_{:04}{:02}{:02}_{:02}{:02}{:02}{}.png",
+            ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second, suffix
+        );
+        let out_path = self.screenshots_dir.join(fname);
+        self.shader.request_screenshot(split_override, pt, out_path);
+    }
+
+    fn evaluate_automation(&mut self) {
+        let mut changed_hud = false;
+        let mut need_sync = false;
+
+        let new_bat = is_on_battery();
+        if new_bat != self.on_battery {
+            self.on_battery = new_bat;
+            changed_hud = true;
+            if self.cfg.battery_saver {
+                need_sync = true;
+            }
+        }
+
+        let mon_cnt = self.shader.active_monitor_count();
+        if mon_cnt != self.last_monitor_count {
+            self.last_monitor_count = mon_cnt;
+            changed_hud = true;
+        }
+
+        let ts = local_timestamp();
+        let slot = time_slot_for_hour(
+            ts.hour,
+            self.cfg.day_start_hour,
+            self.cfg.evening_start_hour,
+            self.cfg.night_start_hour,
+        );
+        if slot != self.time_slot {
+            self.time_slot = slot;
+            changed_hud = true;
+        }
+
+        let probe = probe_foreground_window();
+        if !probe.is_own_process {
+            if let Some(ref exe) = probe.exe_name {
+                let lower = exe.to_ascii_lowercase();
+                if !matches!(
+                    lower.as_str(),
+                    "explorer.exe"
+                        | "shellexperiencehost.exe"
+                        | "searchhost.exe"
+                        | "startmenuexperiencehost.exe"
+                ) && self.fg_exe.as_deref() != Some(exe.as_str())
+                {
+                    self.fg_exe = Some(exe.clone());
+                    changed_hud = true;
+                }
+            }
+
+            let new_bypass = if self.cfg.pause_on_fullscreen && probe.is_fullscreen {
+                Some(
+                    probe
+                        .exe_name
+                        .clone()
+                        .unwrap_or_else(|| "Fullscreen".to_string()),
+                )
+            } else if self.cfg.app_rules_enabled {
+                if let Some(ref exe) = probe.exe_name {
+                    if self.cfg.is_app_excluded(exe) {
+                        Some(exe.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if new_bypass != self.bypass_reason {
+                self.bypass_reason = new_bypass;
+                need_sync = true;
+                changed_hud = true;
+            }
+
+            if self.cfg.app_rules_enabled {
+                let matched_rule = probe
+                    .exe_name
+                    .as_deref()
+                    .and_then(|exe| self.cfg.find_app_preset(exe).map(|s| s.to_string()));
+                if let Some(rule_preset) = matched_rule {
+                    if self.last_app_rule_preset.as_deref() != Some(rule_preset.as_str()) {
+                        if self.pre_app_preset.is_none() {
+                            self.pre_app_preset = Some(self.cfg.preset.clone());
+                        }
+                        self.last_app_rule_preset = Some(rule_preset.clone());
+                        if self.cfg.preset != rule_preset {
+                            self.apply_preset_runtime(&rule_preset);
+                            changed_hud = true;
+                        }
+                    }
+                } else if self.last_app_rule_preset.is_some() {
+                    self.last_app_rule_preset = None;
+                    if let Some(prev) = self.pre_app_preset.take() {
+                        if self.cfg.preset != prev {
+                            self.apply_preset_runtime(&prev);
+                            changed_hud = true;
+                        }
+                    }
+                }
+            } else if self.last_app_rule_preset.is_some() {
+                self.last_app_rule_preset = None;
+                self.pre_app_preset = None;
+            }
+        }
+
+        if self.cfg.schedule_enabled {
+            if self.last_schedule_slot != Some(slot) {
+                self.last_schedule_slot = Some(slot);
+                let target = schedule_preset_for_slot(&self.cfg, slot).to_string();
+                if self.last_app_rule_preset.is_none() && self.cfg.preset != target {
+                    self.apply_preset_runtime(&target);
+                    changed_hud = true;
+                }
+            }
+        } else {
+            self.last_schedule_slot = None;
+        }
+
+        if need_sync {
+            self.sync_engines();
+        }
+        if changed_hud && self.hud.visible {
+            self.render_hud();
+        }
     }
 
     fn reload_luts(&mut self) {
@@ -304,11 +537,28 @@ fn main() {
         };
 
         let luts_dir = luts_directory();
+        let screenshots_dir = if let Some(p) = luts_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            p.join("screenshots")
+        } else {
+            PathBuf::from("screenshots")
+        };
         ensure_builtin_cube_files(&luts_dir);
         let (cfg, cfg_path) = Config::load_or_create();
         let presets = list_available_presets(&luts_dir, &cfg);
         let base_luts = list_base_luts(&luts_dir);
         let active_lut = resolve_lut(&cfg.grade.base_lut, &luts_dir);
+
+        let initial_ts = local_timestamp();
+        let initial_slot = time_slot_for_hour(
+            initial_ts.hour,
+            cfg.day_start_hour,
+            cfg.evening_start_hour,
+            cfg.night_start_hour,
+        );
+        let initial_bat = is_on_battery();
 
         let shader = ShaderController::start(coord_hwnd, cfg.clone(), active_lut.clone());
         let mut matrix = MatrixEngine::new();
@@ -329,6 +579,7 @@ fn main() {
             cfg,
             cfg_path,
             luts_dir,
+            screenshots_dir,
             presets,
             base_luts,
             active_lut,
@@ -340,7 +591,16 @@ fn main() {
             dirty_save: false,
             fallback_checked: false,
             notice_ticks: 0,
+            fg_exe: None,
+            on_battery: initial_bat,
+            bypass_reason: None,
+            time_slot: initial_slot,
+            last_schedule_slot: None,
+            last_app_rule_preset: None,
+            pre_app_preset: None,
+            last_monitor_count: 1,
         };
+        app.evaluate_automation();
         if app.cfg.show_hud_on_start {
             app.hud.set_visible(true);
             app.render_hud();
@@ -381,6 +641,12 @@ fn main() {
             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             'Q' as u32,
         );
+        let _ = RegisterHotKey(
+            Some(coord_hwnd),
+            HK_SHOT,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            'P' as u32,
+        );
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -406,6 +672,7 @@ unsafe extern "system" fn coord_wndproc(
             if wparam.0 == TIMER_WATCH {
                 APP_STATE.with(|slot| {
                     if let Some(app) = slot.borrow_mut().as_mut() {
+                        app.evaluate_automation();
                         if !app.fallback_checked && app.cfg.engine == "shader" {
                             if app.shader.needs_matrix_fallback().is_some() {
                                 app.fallback_checked = true;
@@ -495,7 +762,23 @@ unsafe extern "system" fn coord_wndproc(
                         HK_QUIT => unsafe {
                             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                         },
+                        HK_SHOT => app.take_screenshot(None),
                         _ => {}
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SCREENSHOT_SAVED => {
+            APP_STATE.with(|slot| {
+                if let Some(app) = slot.borrow_mut().as_mut() {
+                    if let Some(res) = app.shader.take_screenshot_result() {
+                        let s = strings(Lang::from_str(&app.cfg.language));
+                        match res {
+                            Ok(fname) => app.set_notice(format!("{}: {fname}", s.notice_shot)),
+                            Err(_) => app.set_notice(s.notice_shot_err),
+                        }
+                        app.render_hud();
                     }
                 }
             });
@@ -734,6 +1017,10 @@ unsafe extern "system" fn coord_wndproc(
                                         app.hud.active_tab = HudTab::Quality;
                                         app.render_hud();
                                     }
+                                    HudCommand::TabAuto => {
+                                        app.hud.active_tab = HudTab::Auto;
+                                        app.render_hud();
+                                    }
                                     HudCommand::SaveCustomPreset => {
                                         if app.cfg.update_active_custom_preset() {
                                             app.set_notice(s.notice_updated);
@@ -832,6 +1119,65 @@ unsafe extern "system" fn coord_wndproc(
                                         let _ = set_autostart(!is_autostart_enabled());
                                         app.render_hud();
                                     }
+                                    HudCommand::TakeScreenshot => app.take_screenshot(None),
+                                    HudCommand::TakeSplitScreenshot => app.take_screenshot(Some(true)),
+                                    HudCommand::OpenScreenshotsFolder => {
+                                        let _ = std::fs::create_dir_all(&app.screenshots_dir);
+                                        open_in_shell(&app.screenshots_dir);
+                                    }
+                                    HudCommand::ToggleAllMonitors => {
+                                        app.cfg.all_monitors = !app.cfg.all_monitors;
+                                        app.sync_engines();
+                                        app.dirty_save = true;
+                                        app.render_hud();
+                                    }
+                                    HudCommand::TogglePauseFullscreen => {
+                                        app.cfg.pause_on_fullscreen = !app.cfg.pause_on_fullscreen;
+                                        app.evaluate_automation();
+                                        app.dirty_save = true;
+                                        app.render_hud();
+                                    }
+                                    HudCommand::ToggleAppRules => {
+                                        app.cfg.app_rules_enabled = !app.cfg.app_rules_enabled;
+                                        app.evaluate_automation();
+                                        app.dirty_save = true;
+                                        app.render_hud();
+                                    }
+                                    HudCommand::ToggleBatterySaver => {
+                                        app.cfg.battery_saver = !app.cfg.battery_saver;
+                                        app.sync_engines();
+                                        app.dirty_save = true;
+                                        app.render_hud();
+                                    }
+                                    HudCommand::ToggleFgExcluded => {
+                                        if let Some(exe) = app.fg_exe.clone() {
+                                            app.cfg.toggle_excluded_app(&exe);
+                                            app.cfg.app_rules_enabled = true;
+                                            app.evaluate_automation();
+                                            app.dirty_save = true;
+                                            app.render_hud();
+                                        }
+                                    }
+                                    HudCommand::OpenConfigFile => {
+                                        let _ = Config::save_to(&app.cfg, &app.cfg_path);
+                                        open_in_shell(&app.cfg_path);
+                                    }
+                                    HudCommand::ToggleSchedule => {
+                                        app.cfg.schedule_enabled = !app.cfg.schedule_enabled;
+                                        app.last_schedule_slot = None;
+                                        app.evaluate_automation();
+                                        app.dirty_save = true;
+                                        app.render_hud();
+                                    }
+                                    HudCommand::CycleDayPreset => {
+                                        app.cycle_schedule_preset(TimeSlot::Day);
+                                    }
+                                    HudCommand::CycleEveningPreset => {
+                                        app.cycle_schedule_preset(TimeSlot::Evening);
+                                    }
+                                    HudCommand::CycleNightPreset => {
+                                        app.cycle_schedule_preset(TimeSlot::Night);
+                                    }
                                     HudCommand::ExitApp => unsafe {
                                         let _ =
                                             PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -873,6 +1219,14 @@ unsafe extern "system" fn coord_wndproc(
                         }
                         tray_cmd::TOGGLE_SPLIT => {
                             app.cfg.split_preview = !app.cfg.split_preview;
+                            app.sync_engines();
+                            app.dirty_save = true;
+                            app.render_hud();
+                        }
+                        tray_cmd::TAKE_SHOT => app.take_screenshot(None),
+                        tray_cmd::TAKE_SPLIT_SHOT => app.take_screenshot(Some(true)),
+                        tray_cmd::TOGGLE_ALL_MONITORS => {
+                            app.cfg.all_monitors = !app.cfg.all_monitors;
                             app.sync_engines();
                             app.dirty_save = true;
                             app.render_hud();
@@ -954,6 +1308,7 @@ unsafe extern "system" fn coord_wndproc(
                 let _ = UnregisterHotKey(Some(hwnd), HK_SPLIT);
                 let _ = UnregisterHotKey(Some(hwnd), HK_NEXT);
                 let _ = UnregisterHotKey(Some(hwnd), HK_QUIT);
+                let _ = UnregisterHotKey(Some(hwnd), HK_SHOT);
                 PostQuitMessage(0);
             }
             LRESULT(0)
